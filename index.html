@@ -531,7 +531,7 @@ input.focusable.focused, textarea.focusable.focused { border-color:var(--green) 
    ║    s  = x  (capture)                                      ║
    ║    o  = O-O  (ooo = O-O-O)  ·  o = select in menus        ║
    ║    nn = clear buffer  (voice says "buffer cleared")        ║
-   ║    ee = back / exit                                       ║
+   ║    ee = back / exit  (mid-move it is the square a1)       ║
    ║    mmm= read current clocks loud                          ║
    ║                                                           ║
    ║  KEY READOUT                                              ║
@@ -562,7 +562,7 @@ input.focusable.focused, textarea.focusable.focused { border-color:var(--green) 
    ║    Nfxe4     →  l h s i d    (disambig+capture)           ║
    ║                                                           ║
    ║  PROMOTION  (after pawn reaches rank 1/8)                 ║
-   ║    r=Q  k=B  l=N  m=R  (choose after move executes)       ║
+   ║    e8 → i j, then  r=Q  k=B  l=N  m=R                     ║
    ║                                                           ║
    ║  STUDY ONLY                                               ║
    ║    j          = undo last move                            ║
@@ -609,6 +609,8 @@ let pollTimer = null;
 let inputTokens      = [];
 let pendingPromotion = null; 
 
+let lastPromoAt  = 0;   // when a promotion piece was picked
+let tokenTimer   = null;
 let lastRTime    = 0;   
 let oCastleCount = 0;
 let oCastleTimer = null;
@@ -1144,47 +1146,48 @@ async function lichessPost(path,body=null){
   const r=await fetch("https://lichess.org"+path,opts);if(!r.ok)throw new Error("HTTP "+r.status);return r;
 }
 async function startStream(){
-  streamCtrl=new AbortController();
-  try{
-    const resp=await fetch(`https://lichess.org/api/board/game/stream/${gameId}`,{headers:{Authorization:"Bearer "+TOKEN},signal:streamCtrl.signal});
-    if(!resp.ok){
-      const d=await readErr(resp);
-      log("❌ Board stream refused: "+d,"err");
-      speakRaw("Lichess refused this game for the board API. Blitz games only work when they come from a direct challenge.");
-      return;
-    }
-    const reader=resp.body.getReader();const dec=new TextDecoder();let buf="";
-    while(true){
-      const{done,value}=await reader.read();if(done)break;
-      buf+=dec.decode(value,{stream:true});const lines=buf.split("\n");buf=lines.pop();
-      for(const line of lines){if(line.trim()){try{handleStreamEvent(JSON.parse(line));}catch(e){}}}
-    }
-  }catch(e){}
+  const ctrl=streamCtrl=new AbortController(), gid=gameId;
+  const live=()=>!ctrl.signal.aborted && !gameOver && gameId===gid && gameMode==="lichess";
+  let everOpen=false;
+  while(live()){                      // a dropped stream is reopened, not left dead
+    try{
+      const resp=await fetch(`https://lichess.org/api/board/game/stream/${gid}`,{headers:{Authorization:"Bearer "+TOKEN},signal:ctrl.signal});
+      if(!resp.ok){
+        const d=await readErr(resp);
+        if(!live()) return;
+        log("❌ Board stream refused: "+d,"err");
+        if(!everOpen){
+          speakRaw("Lichess refused this game for the board API. Blitz games only work when they come from a direct challenge.");
+          return;
+        }
+      } else {
+        if(everOpen) log("↻ Board stream reconnected","ok");
+        everOpen=true;
+        const reader=resp.body.getReader();const dec=new TextDecoder();let buf="";
+        while(true){
+          const{done,value}=await reader.read();if(done)break;
+          if(!live()) return;
+          buf+=dec.decode(value,{stream:true});const lines=buf.split("\n");buf=lines.pop();
+          for(const line of lines){if(line.trim()){try{handleStreamEvent(JSON.parse(line));}catch(e){console.error(e);}}}
+        }
+      }
+    }catch(e){}
+    if(!live()) return;
+    log("⚠ Board stream lost, reconnecting…","err");
+    await new Promise(r=>setTimeout(r,3000));
+  }
 }
 function handleStreamEvent(event){
   if(event.type==="gameFull"||event.type==="gameState"){
     latestState=event.state||event;const movesStr=(latestState.moves||"").trim();const uciList=movesStr?movesStr.split(" "):[];
+    const ownPly=confirmFromBoard(uciList);
     if(uciList.length>sanMoves.length){
       const newUci=uciList.slice(sanMoves.length);
       for(const uci of newUci){
-        const from=uci.slice(0,2),to=uci.slice(2,4),promo=uci[4]?uci[4].toUpperCase():undefined;
-        const result=chess.move({from,to,promotion:promo});if(!result){rebuildBoard(uciList);break;}
-        const mover=(sanMoves.length%2===0)?"white":"black";sanMoves.push(result.san);
-        /* my own move came back from the server → it is confirmed.
-           Announce it once (here or on the POST, whichever wins the race). */
-        if(mover===myColor && sentPending && (sentPending.uci===uci || sentPending.san===result.san)){
-          sentPending.echoed=true;
-          if(!sentPending.announced){
-            sentPending.announced=true;
-            log(`✓ SENT: ${result.san}`,"ok");
-            announceSent(result.san);
-          } else {
-            log(`✓ ${result.san} confirmed by board`,"ok");
-          }
-          sentPending=null;
-        } else {
-          speakMove(result.san);
-        }
+        const result=applyServerUci(chess,uci);if(!result){rebuildBoard(uciList);break;}
+        const ply=sanMoves.length;
+        const mover=(ply%2===0)?"white":"black";sanMoves.push(result.san);
+        if(ply!==ownPly) speakMove(result.san);        // my own move already got its tone
         if(mover==="white")whiteMs+=whiteInc;else blackMs+=blackInc;
       }
       renderMoves();syncWithLichess();
@@ -1232,7 +1235,7 @@ function endGame(spoken,label,type,reason){
   if(goneTimer){clearTimeout(goneTimer);goneTimer=null;}
   log(`🏁 GAME OVER — ${(reason||"").toUpperCase()} — ${label}`,type||"ok");
   updateTurnDot();
-  beep(label==="YOU WIN"?1320:330,260,0.05);
+  setTimeout(()=>beep(label==="YOU WIN"?1320:330,260,0.05),500);   // after the sent tone
   speakRaw("Game over. "+spoken,true);
 }
 function handleOpponentGone(ev){
@@ -1299,11 +1302,16 @@ function localDrawReason(){
   if(chess.in_threefold_repetition()) return "Threefold repetition. Draw.";
   return "Draw by the fifty move rule.";
 }
+/* Lichess may write castling as king-takes-rook (e1h1); chess.js wants e1g1 */
+const CASTLE_ALIAS={e1h1:"e1g1",e1a1:"e1c1",e8h8:"e8g8",e8a8:"e8c8"};
+function applyServerUci(ch,uci){
+  const go=u=>ch.move({from:u.slice(0,2),to:u.slice(2,4),promotion:u[4]?u[4].toLowerCase():undefined});
+  return go(uci)||(CASTLE_ALIAS[uci]?go(CASTLE_ALIAS[uci]):null);
+}
 function rebuildBoard(uciList){
   chess=new Chess();sanMoves=[];
   for(const uci of uciList){
-    const from=uci.slice(0,2),to=uci.slice(2,4),promo=uci[4]?uci[4].toUpperCase():undefined;
-    const r=chess.move({from,to,promotion:promo});if(r)sanMoves.push(r.san);
+    const r=applyServerUci(chess,uci);if(!r)break;sanMoves.push(r.san);
   }
 }
 /* ── Voice confirmation that a move actually went out.
@@ -1323,7 +1331,7 @@ function announceSent(san){ announceOwnMove(san); }
 
 async function sendUci(uci, san){
   if(gameMode==="bot"){
-    const from=uci.slice(0,2),to=uci.slice(2,4),promo=uci[4]?uci[4].toUpperCase():undefined;
+    const from=uci.slice(0,2),to=uci.slice(2,4),promo=uci[4]?uci[4].toLowerCase():undefined;
     const result=chess.move({from,to,promotion:promo});
     if(!result){ log("❌ Illegal move — nothing sent","err"); speakRaw("Illegal move"); return; }
     // your increment
@@ -1337,30 +1345,56 @@ async function sendUci(uci, san){
     scheduleBotMove();return;
   }
 
-  /* ── LICHESS ── announce only once the server has accepted the move ── */
-  const label = san || uci;
-  const pend  = {san:label, uci, announced:false, echoed:false, t:Date.now()};
+  /* ── LICHESS ── the tone plays only once lichess has really accepted the
+     move: either the POST is answered OK, or the move shows up in the game
+     stream. Whichever comes first plays it; the other one stays silent. ── */
+  const label = san || uci, gid = gameId;
+  const pend  = {san:label, uci, ply:sanMoves.length, announced:false, echoed:false};
   sentPending = pend;
   log(`⏳ Sending ${label}…`);
-  try{
-    await lichessPost(`/api/board/game/${gameId}/move/${uci}`);
-    if(sentPending===pend && !pend.announced){
-      pend.announced=true;
-      log(`✓ SENT: ${label}`,"ok");
-      announceSent(label);                          // ← spoken confirmation
+  const warnIfSilent=()=>{
+    if(sentPending===pend && !pend.announced && gameId===gid && !gameOver){
+      log(`⚠ ${label}: not confirmed by lichess`,"err");
+      beepBad(); speakRaw("Move not confirmed");
     }
-    setTimeout(()=>{                                 // watchdog, logs only
-      if(sentPending===pend && !pend.echoed) log(`⚠ ${label}: no board echo yet`,"err");
-    },6000);
+  };
+  const slow=setTimeout(warnIfSilent,8000);
+  try{
+    await lichessPost(`/api/board/game/${gid}/move/${uci}`);
+    clearTimeout(slow);
+    if(gameId===gid) confirmSent(pend);
   }catch(e){
-    if(sentPending===pend) sentPending=null;
-    log("❌ Server rejected "+label+": "+e.message,"err");
-    speakRaw("Move rejected");
+    clearTimeout(slow);
+    if(pend.announced||gameId!==gid) return;         // the board already showed it
+    if(/^HTTP /.test(e.message)){                    // lichess said no
+      if(sentPending===pend) sentPending=null;
+      log("❌ Server rejected "+label+": "+e.message,"err");
+      beepBad(); speakRaw("Move rejected");
+    } else {                                         // connection dropped: it may still have arrived
+      log(`⚠ ${label}: connection problem, waiting for the board…`,"err");
+      setTimeout(warnIfSilent,4000);
+    }
   }
+}
+function confirmSent(pend){
+  if(pend.announced) return;
+  pend.announced=true;
+  log(`✓ SENT: ${pend.san}`,"ok");
+  announceSent(pend.san);
+}
+/* Is my waiting move in the server's move list? Returns its index, or -1. */
+function confirmFromBoard(uciList){
+  const p=sentPending; if(!p) return -1;
+  const u=uciList[p.ply]; if(!u) return -1;
+  if(u!==p.uci && !(/^O-O/.test(p.san) && CASTLE_ALIAS[u]===p.uci)) return -1;
+  p.echoed=true; sentPending=null;
+  confirmSent(p);
+  return p.ply;
 }
 function sendMoveManual(){
   const san=$("move-input").value.trim();if(!san||!chess)return;
-  const result=chess.move(san,{sloppy:true});
+  let result=chess.move(san,{sloppy:true});
+  if(!result && /^([a-h]x)?[a-h][18]$/.test(san)) result=chess.move(san+"=Q");   // plain "e8" = queen
   if(!result){
     $("move-input").value="";
     log("❌ Illegal move: "+san,"err"); speakRaw("Illegal move");
@@ -1509,7 +1543,7 @@ function handleSFMsg(e){
   if(!data || !data.startsWith("bestmove")) return;
   sfBusy=false;const uci=data.split(" ")[1];
   if(!uci||uci==="(none)"){log("🏁 No moves (bot)","ok");stopTimer();return;}
-  const from=uci.slice(0,2),to=uci.slice(2,4),promo=uci[4]?uci[4].toUpperCase():undefined;
+  const from=uci.slice(0,2),to=uci.slice(2,4),promo=uci[4]?uci[4].toLowerCase():undefined;
   const result=chess.move({from,to,promotion:promo});if(!result)return;
   // bot increment
   if(currentTurn==="white") whiteMs+=whiteInc; else blackMs+=blackInc;
@@ -1652,6 +1686,11 @@ function handleStudyMoveMade(san){
    8BITDO INPUT ENGINE
    ═══════════════════════════════════════════════════════════════ */
 
+function eeIsSquareA1(){
+  if(inputTokens.length>=2) return true;             // a move was already being typed
+  if(!chess||!inputTokens.length||!canMoveNow()) return false;
+  return chess.moves({verbose:true}).some(m=>m.piece==="p"&&m.to==="a1"&&m.from==="a2");
+}
 function handle8BitDo(ev){
   const isInput=document.activeElement&&
     (document.activeElement.tagName==="INPUT"||document.activeElement.tagName==="TEXTAREA");
@@ -1670,8 +1709,10 @@ function handle8BitDo(ev){
 
   if(k==="e"){
     const now=Date.now();
-    if(now-lastETime<400){ clearBufferSilent(); updateBufferDisplay(); lastETime=0; goBackGlobally(); return; }
-    lastETime=now;
+    /* ee is also the square a1: "Ra1" must not quit the game */
+    if(boardScreen && now-lastETime<400 && !pendingPromotion && eeIsSquareA1()) lastETime=0;
+    else if(now-lastETime<400){ clearBufferSilent(); updateBufferDisplay(); lastETime=0; goBackGlobally(); return; }
+    else lastETime=now;
     if(!boardScreen){ return; }   // menus: e no longer moves the focus
     // falls through to coord logic at bottom of function
   }
@@ -1697,6 +1738,9 @@ function handle8BitDo(ev){
   }
 
   if(k.length>1) return;
+  if(ev.repeat && boardScreen) return;               // a held button counts once
+  /* a second press on the promotion button must not start a new move */
+  if(Date.now()-lastPromoAt<450 && "rklm".includes(k)) return;
 
   /* ── mmm = read clocks loudly ── */
   if (k === "m") {
@@ -1794,14 +1838,16 @@ function handle8BitDo(ev){
   if(k==="o" && boardScreen){
     oCastleCount++; clearTimeout(oCastleTimer);
     oCastleTimer=setTimeout(()=>{
-      if(currentTurn!==myColor && gameMode!=="study"){ oCastleCount=0; return; }
+      if(!chess || !canMoveNow()){ oCastleCount=0; return; }
       const san=oCastleCount>=3?"O-O-O":"O-O";
       const result=chess.move(san,{sloppy:true});
       if(result){
         chess.undo();
-        if(gameMode==="study"){ chess.move(san); handleStudyMoveMade(san); }
-        else{ log(`⚡ ${san} → sending…`,"ok"); sendUci(result.from+result.to); }
-      }
+        if(gameMode==="study"){ chess.move(san); handleStudyMoveMade(result.san); }
+        else if(gameMode==="puzzle") puzzleTry(result.from+result.to,false,result.san);
+        else{ log(`⚡ ${san} → sending…`,"ok"); sendUci(result.from+result.to, result.san); }
+        clearBufferSilent(); updateBufferDisplay();
+      } else { log(`❌ ${san} not possible`,"err"); beepBad(); speakRaw("Castling not possible"); }
       oCastleCount=0;
     },400);
     return;
@@ -1986,8 +2032,10 @@ function pushToken(tok){
   speakToken(tok);
   updateBufferDisplay();
   // Allow input in study always; in live modes when it's your turn or turn not yet known
-  const canMove=!gameOver&&((gameMode==="study")||(gameMode==="puzzle")||(currentTurn===myColor)||(currentTurn===null));
-  if(canMove) tryExecuteTokens();
+  if(canMoveNow()) tryExecuteTokens();
+}
+function canMoveNow(){
+  return !gameOver&&((gameMode==="study")||(gameMode==="puzzle")||(currentTurn===myColor)||(currentTurn===null));
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -2010,22 +2058,23 @@ function tryExecuteTokens(){
   const coordCount=inputTokens.filter(t=>t.type==="coord").length;
   if(coordCount<2) return; // need at least destination square (2 coords)
 
-  const candidates=buildSANCandidates(inputTokens);
-  for(const san of candidates){
-    const result=chess.move(san,{sloppy:true});
-    if(result){
-      chess.undo();
-      // Promotion?
-      if(result.piece==="p" && (result.to[1]==="1"||result.to[1]==="8")){
-        pendingPromotion={from:result.from,to:result.to};
-        inputTokens=[];
-        updateBufferDisplay();
-        log("♟ PROMOTE?  r=Q  k=B  l=N  m=R","ok");
-        return;
-      }
-      doMove(result);
+  const hit=findTokenMove();
+  if(hit){
+    /* "N b d" may be Nb4 or the start of Nbd2. Only when both are possible,
+       wait a moment for the next key instead of sending the wrong move. */
+    if(longerMovePossible()){
+      const cap=inputTokens.findIndex(t=>t.type==="capture");
+      const after=cap<0?-1:inputTokens.slice(cap+1).filter(t=>t.type==="coord").length;
+      if(after===1) return;                          // x needs a full square after it
+      tokenTimer=setTimeout(()=>{
+        tokenTimer=null;
+        if(!chess||!canMoveNow()) return;
+        const again=findTokenMove(); if(again) executeTokenMove(again);
+      },900);
       return;
     }
+    executeTokenMove(hit);
+    return;
   }
 
   // Give up if too many tokens built up
@@ -2033,6 +2082,40 @@ function tryExecuteTokens(){
     log("❌ No valid move — buffer cleared","err");
     clearBuffer("No valid move");
   }
+}
+
+function findTokenMove(){
+  for(const san of buildSANCandidates(inputTokens)){
+    let r=chess.move(san,{sloppy:true});
+    /* chess.js does not know "e8" or "dxe8" without a piece, so ask with a queen;
+       the real piece is chosen in the promotion step */
+    if(!r && /^[a-h].*[18]$/.test(san)) r=chess.move(san+"=Q",{sloppy:true});
+    if(r){ chess.undo(); return r; }
+  }
+  return null;
+}
+function executeTokenMove(result){
+  if(result.piece==="p" && (result.to[1]==="1"||result.to[1]==="8")){
+    pendingPromotion={from:result.from,to:result.to};
+    inputTokens=[];
+    updateBufferDisplay();
+    log("♟ PROMOTE?  r=Q  k=B  l=N  m=R","ok");
+    speakRaw("Promote to?",true);
+    return;
+  }
+  doMove(result);
+}
+/* Could the keys so far be the beginning of a longer (disambiguated) move? */
+function longerMovePossible(){
+  const pt=inputTokens.find(t=>t.type==="piece"); if(!pt) return false;
+  const cap=inputTokens.some(t=>t.type==="capture");
+  const co=inputTokens.filter(t=>t.type==="coord");
+  return chess.moves().some(san=>{
+    const m=san.match(/^([NBRQK])([a-h]?[1-8]?)(x?)([a-h][1-8])[+#]?$/);
+    if(!m||m[1]!==pt.char||!!m[3]!==cap) return false;
+    const seq=m[2]+m[4];
+    return seq.length>co.length && co.every((t,i)=>t.chars.includes(seq[i]));
+  });
 }
 
 function buildSANCandidates(tokens){
@@ -2102,7 +2185,7 @@ function doMove(result){
     handleStudyMoveMade(result.san);
   } else {
     log(`⚡ ${result.san} → sending…`,"ok");
-    sendUci(result.from+result.to+(result.promotion||""));
+    sendUci(result.from+result.to+(result.promotion||""), result.san);
   }
   clearBufferSilent();
   updateBufferDisplay();
@@ -2112,7 +2195,7 @@ function doMove(result){
 function executePromotion(promo){
   if(!pendingPromotion) return;
   const{from,to}=pendingPromotion;
-  pendingPromotion=null;
+  pendingPromotion=null; lastPromoAt=Date.now();
   const result=chess.move({from,to,promotion:promo});
   if(!result){log("❌ Promotion failed","err");clearBuffer();return;}
   chess.undo();
@@ -2125,7 +2208,7 @@ function executePromotion(promo){
     handleStudyMoveMade(result.san);
   } else {
     log(`⚡ ${result.san} → sending…`,"ok");
-    sendUci(from+to+promo);
+    sendUci(from+to+promo, result.san);
   }
   clearBufferSilent();
   updateBufferDisplay();
@@ -2139,6 +2222,7 @@ function clearBuffer(reason){
   speakRaw(reason ? reason+", buffer cleared" : "Buffer cleared");
 }
 function clearBufferSilent(){
+  if(tokenTimer){ clearTimeout(tokenTimer); tokenTimer=null; }
   pendingPromotion=null; inputTokens=[];
 }
 
@@ -2151,6 +2235,7 @@ function tokenLabel(tok){
 }
 
 function updateBufferDisplay(){
+  if(tokenTimer){ clearTimeout(tokenTimer); tokenTimer=null; }   // keys changed
   const el=$("buffer-display");
   if(pendingPromotion){
     el.textContent="PROMOTE?  r=Q  k=B  l=N  m=R";
@@ -2283,21 +2368,116 @@ function getEngVoice(){
   return _engVoice;
 }
 
-/* ── short audio cues (no files, WebAudio) ── */
-function beep(freq,ms,vol,type){
+/* ── Audio cues (WebAudio, with an <audio> fallback) ──
+   Phones only allow sound that was unlocked by a key press or a tap. The sent
+   tone plays later, when lichess answers, so every key press re-unlocks audio
+   and keeps the output awake. If WebAudio is still blocked or frozen at that
+   moment, the same tone is played through a normal <audio> element. */
+const SENT_TONES=[[1046,0,130],[1568,120,200]];     // [Hz, start ms, length ms]
+const SENT_VOL=0.4;
+let audioStale=false, sentAudio=null, sentWav="", lastWake=0;
+
+function getAudioCtx(){
+  if(!audioCtx||audioCtx.state==="closed"){
+    const AC=window.AudioContext||window.webkitAudioContext; if(!AC) return null;
+    audioCtx=new AC();
+  }
+  return audioCtx;
+}
+/* iPhone: "playback" is audible even with the silent switch on; the microphone needs its own mode */
+function setAudioSession(mic){
+  try{ if(navigator.audioSession) navigator.audioSession.type=mic?"play-and-record":"playback"; }catch(e){}
+}
+function makeWav(tones,vol){
+  const rate=22050, end=Math.max(...tones.map(t=>t[1]+t[2]))+30, n=Math.ceil(rate*end/1000);
+  const b=new Uint8Array(44+n*2), d=new DataView(b.buffer);
+  const str=(o,x)=>{ for(let i=0;i<x.length;i++) b[o+i]=x.charCodeAt(i); };
+  str(0,"RIFF"); d.setUint32(4,36+n*2,true); str(8,"WAVEfmt "); d.setUint32(16,16,true);
+  d.setUint16(20,1,true); d.setUint16(22,1,true); d.setUint32(24,rate,true); d.setUint32(28,rate*2,true);
+  d.setUint16(32,2,true); d.setUint16(34,16,true); str(36,"data"); d.setUint32(40,n*2,true);
+  for(let i=0;i<n;i++){
+    let v=0;
+    for(const[f,st,len]of tones){
+      const t=i/rate-st/1000, L=len/1000;
+      if(t>=0&&t<L) v+=Math.sin(2*Math.PI*f*t)*Math.min(1,t/0.005)*Math.pow(1-t/L,1.5);
+    }
+    d.setInt16(44+i*2,Math.max(-1,Math.min(1,v*vol))*32767,true);
+  }
+  let bin=""; for(const x of b) bin+=String.fromCharCode(x);
+  return "data:audio/wav;base64,"+btoa(bin);
+}
+function unlockAudio(){                              // runs inside every key press / tap
   try{
-    if(!audioCtx){ const AC=window.AudioContext||window.webkitAudioContext; if(!AC) return; audioCtx=new AC(); }
-    if(audioCtx.state==="suspended") audioCtx.resume();
-    const o=audioCtx.createOscillator(), g=audioCtx.createGain();
-    o.type=type||"sine"; o.frequency.value=freq||880;
-    o.connect(g); g.connect(audioCtx.destination);
-    const t=audioCtx.currentTime, v=vol||0.05, d=(ms||90)/1000;
-    g.gain.setValueAtTime(v,t);
-    g.gain.exponentialRampToValueAtTime(0.0001,t+d);
-    o.start(t); o.stop(t+d);
+    if(audioStale){ audioStale=false; try{ audioCtx&&audioCtx.close().catch(()=>{}); }catch(e){} audioCtx=null; }
+    if(!audioCtx) setAudioSession(recogOn);
+    const ctx=getAudioCtx();
+    if(ctx){
+      if(ctx.state!=="running"){ const p=ctx.resume(); if(p&&p.catch) p.catch(()=>{}); }
+      if(Date.now()-lastWake>2000){                  // inaudible hum: keeps Bluetooth output awake
+        lastWake=Date.now();
+        const o=ctx.createOscillator(), g=ctx.createGain();
+        o.frequency.value=30; g.gain.value=0.0005;
+        o.connect(g); g.connect(ctx.destination);
+        o.start(); o.stop(ctx.currentTime+5);
+      }
+    }
+  }catch(e){}
+  if(!sentAudio){
+    try{
+      sentWav=makeWav(SENT_TONES,SENT_VOL);
+      sentAudio=new Audio(makeWav([[440,0,30]],0));  // silent: only unlocks the element
+      const p=sentAudio.play(); if(p&&p.catch) p.catch(()=>{ sentAudio=null; });
+    }catch(e){ sentAudio=null; }
+  }
+}
+["keydown","touchend","click"].forEach(t=>document.addEventListener(t,unlockAudio,true));
+
+function playSentFallback(){
+  audioStale=true;                                   // rebuilt on the next key press
+  try{
+    if(!sentAudio) sentAudio=new Audio();
+    sentAudio.src=sentWav||(sentWav=makeWav(SENT_TONES,SENT_VOL));
+    const p=sentAudio.play();
+    if(p&&p.catch) p.catch(e=>log("🔇 Tone blocked by the browser — press any key","err"));
   }catch(e){}
 }
-function beepSent(){ beep(1046,70,0.06); setTimeout(()=>beep(1568,110,0.06),75); }
+function scheduleTones(ctx,tones,vol,type){
+  const out=ctx.createGain(); out.connect(ctx.destination);
+  const now=ctx.currentTime+0.01;
+  for(const[f,st,len]of tones){
+    const o=ctx.createOscillator(), g=ctx.createGain(), t=now+st/1000, e=t+len/1000;
+    o.type=type||"sine"; o.frequency.value=f;
+    g.gain.setValueAtTime(0.0001,t);
+    g.gain.exponentialRampToValueAtTime(vol,t+0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001,e);
+    o.connect(g); g.connect(out); o.start(t); o.stop(e+0.02);
+  }
+  return out;
+}
+function beep(freq,ms,vol,type){
+  try{
+    const ctx=getAudioCtx(); if(!ctx) return;
+    if(ctx.state!=="running"){ const p=ctx.resume(); if(p&&p.catch) p.catch(()=>{}); }
+    scheduleTones(ctx,[[freq||880,0,ms||90]],vol||0.05,type);
+  }catch(e){}
+}
+/* The "it was really sent" tone: exactly one of WebAudio / fallback is heard. */
+function beepSent(){
+  let ctx=null; try{ ctx=getAudioCtx(); }catch(e){}
+  if(!ctx){ playSentFallback(); return; }
+  let settled=false;
+  const viaCtx=()=>{
+    if(settled) return; settled=true;
+    let out; const t0=ctx.currentTime;
+    try{ out=scheduleTones(ctx,SENT_TONES,SENT_VOL); }catch(e){ playSentFallback(); return; }
+    setTimeout(()=>{                                 // says "running" but its clock is frozen
+      if(ctx.currentTime===t0){ out.disconnect(); playSentFallback(); }
+    },180);
+  };
+  if(ctx.state==="running"){ viaCtx(); return; }
+  try{ const p=ctx.resume(); if(p&&p.then) p.then(()=>{ if(ctx.state==="running") viaCtx(); }).catch(()=>{}); }catch(e){}
+  setTimeout(()=>{ if(!settled){ settled=true; playSentFallback(); } },250);
+}
 function beepOk(){ beep(988,80,0.05); }
 function beepBad(){ beep(180,220,0.06,"square"); }
 
@@ -2631,6 +2811,7 @@ async function toggleMic(){
     log("🎤 insecure origin — permission cannot be remembered here","err");
     speakRaw("This page is not on https, so the browser will ask every time. It will listen for one move per activation.");
   }
+  setAudioSession(true);                 // must allow recording before the mic is opened
   if(!(await primeMic())){
     stopMic("permission denied",
       "Microphone permission was denied. Allow it in the browser's site settings, then switch voice back on.");
@@ -2642,6 +2823,7 @@ async function toggleMic(){
   speakRaw(window.isSecureContext?"Voice input on":"Listening. Say your move.");
 }
 function updateMicBtn(){
+  setAudioSession(recogOn);
   ["mic-btn","pz-mic-btn"].forEach(id=>{
     const b=$(id); if(b) b.classList.toggle("on",recogOn);
   });
