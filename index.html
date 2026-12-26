@@ -627,7 +627,6 @@ const START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
 /* ── Move-send confirmation (voice) ── */
 let sentPending  = null;   // {san, uci, announced, echoed} — move waiting for lichess
-let lastConfirmAt= 0;      // timestamp of the last spoken confirmation
 
 /* ── Lichess account / ratings ── */
 let accountData    = null;
@@ -1182,14 +1181,19 @@ function handleStreamEvent(event){
     latestState=event.state||event;const movesStr=(latestState.moves||"").trim();const uciList=movesStr?movesStr.split(" "):[];
     const ownPly=confirmFromBoard(uciList);
     if(uciList.length>sanMoves.length){
-      const newUci=uciList.slice(sanMoves.length);
+      const newUci=uciList.slice(sanMoves.length); let toRead=null;
       for(const uci of newUci){
-        const result=applyServerUci(chess,uci);if(!result){rebuildBoard(uciList);break;}
+        const result=applyServerUci(chess,uci);if(!result){
+          rebuildBoard(uciList);
+          toRead=(sanMoves.length%2===1?"white":"black")!==myColor?sanMoves[sanMoves.length-1]:null;
+          break;
+        }
         const ply=sanMoves.length;
         const mover=(ply%2===0)?"white":"black";sanMoves.push(result.san);
-        if(ply!==ownPly) speakMove(result.san);        // my own move already got its tone
+        toRead=(ply!==ownPly && mover!==myColor)?result.san:null;   // my own move gets its tone
         if(mover==="white")whiteMs+=whiteInc;else blackMs+=blackInc;
       }
+      if(toRead) speakMove(toRead);
       renderMoves();syncWithLichess();
     } else if(uciList.length<sanMoves.length){rebuildBoard(uciList);renderMoves();syncWithLichess();}
     checkGameEnd(latestState);
@@ -1317,7 +1321,6 @@ function rebuildBoard(uciList){
 /* ── Voice confirmation that a move actually went out.
       Reads the move itself, nothing else. ── */
 function announceOwnMove(san){
-  lastConfirmAt = Date.now();
   beepSent();                        // the "it went out" cue
   if(!ttsEnabled) return;
   if(announceTyping){                // already heard it key by key — don't say it twice,
@@ -1407,6 +1410,7 @@ function sendMoveManual(){
   $("move-input").value="";
 }
 function disconnect(){
+  stopMoveSpeech();
   if(streamCtrl){streamCtrl.abort();streamCtrl=null;}
   if(eventsCtrl){eventsCtrl.abort();eventsCtrl=null;}
   if(seekCtrl){seekCtrl.abort();seekCtrl=null;}
@@ -1733,7 +1737,7 @@ function handle8BitDo(ev){
   if(key==="Backspace"){
     ev.preventDefault();
     if(pendingPromotion){ pendingPromotion=null; clearBuffer(); return; }
-    if(inputTokens.length>0){ inputTokens.pop(); updateBufferDisplay(); if(announceTyping) speakRaw("back"); }
+    if(inputTokens.length>0){ inputTokens.pop(); updateBufferDisplay(); if(announceTyping) speakRaw("back",false,true); }
     return;
   }
 
@@ -1859,7 +1863,7 @@ function handle8BitDo(ev){
     const lastTok=inputTokens[inputTokens.length-1];
     if(now-lastRTime<500 && lastTok && lastTok.type==="piece" && lastTok.char==="Q"){
       lastTok.char="K"; lastRTime=0; log("[King]"); updateBufferDisplay();
-      if(announceTyping) speakRaw("King");
+      if(announceTyping) speakRaw("King",false,true);
     } else {
       pushToken({type:"piece",char:"Q"}); lastRTime=now;
     }
@@ -2011,11 +2015,11 @@ function resolveCoordRole(){
 }
 function speakToken(tok){
   if(!announceTyping||!ttsEnabled) return;
-  if(tok.type==="piece"){ speakRaw(PIECE_WORD[tok.char]||tok.char); return; }
-  if(tok.type==="capture"){ speakRaw("takes"); return; }
+  if(tok.type==="piece"){ speakRaw(PIECE_WORD[tok.char]||tok.char,false,true); return; }
+  if(tok.type==="capture"){ speakRaw("takes",false,true); return; }
   if(tok.type==="coord"){
     const role=resolveCoordRole();
-    speakRaw(role==="file" ? tok.chars[0] : tok.chars[1]);
+    speakRaw(role==="file" ? tok.chars[0] : tok.chars[1],false,true);
   }
 }
 function toggleAnnounceTyping(){
@@ -2259,8 +2263,8 @@ function mirrorBuffer(el){
 function sq(s){ return s[0]+" "+s[1]; } // "f1" → "f 1" (reads cleanly as "eff one")
 
 function sanToSpeech(san){
-  if(san==="O-O")   return "Kingside castling";
-  if(san==="O-O-O") return "Queenside castling";
+  const castle=san.match(/^O-O(-O)?([+#]?)$/);
+  if(castle) return (castle[1]?"Queenside":"Kingside")+" castling"+(castle[2]==="#"?", checkmate":castle[2]?", check":"");
 
   // Detect check / checkmate from the SAN suffix BEFORE stripping
   const isCheckmate = san.endsWith("#");
@@ -2303,17 +2307,68 @@ function sanToSpeech(san){
   return `Pawn ${dest}${suffix}`;
 }
 
+/* ── The opponent's move has priority over every other voice output ──
+   · it cuts off whatever is being said
+   · while it is read out, key readouts are dropped and other messages wait
+   · if the phone does not actually start speaking, it is tried again, and as a
+     last resort spoken on the next key press (iPhones always allow that)      */
+let moveSpeech   = null;   // {text, tries, started, timer} while a move is being read
+let unspokenMove = null;   // the phone stayed silent: say it on the next key press
+let heldSpeech   = [];     // messages waiting for the move to finish
+let speechGen    = 0;      // newer speech invalidates anything still waiting to start
+
 function speakMove(san){
-  if(!ttsEnabled) return;
   const text=sanToSpeech(san);
-  /* If the confirmation of my own move is still being spoken, queue this one
-     behind it instead of cutting it off. */
-  const busy = ("speechSynthesis" in window) &&
-               (window.speechSynthesis.speaking || window.speechSynthesis.pending);
-  const queue = busy && (Date.now()-lastConfirmAt < 4000);
-  speakRaw(text, queue);
   log(`🔊 ${text}`,"tts");
+  if(!ttsEnabled||!("speechSynthesis" in window)) return;
+  stopMoveSpeech();
+  moveSpeech={text,tries:0,started:false,timer:null};
+  tryMoveSpeech(moveSpeech,60);
 }
+function stopMoveSpeech(){
+  if(moveSpeech) clearTimeout(moveSpeech.timer);
+  moveSpeech=null; unspokenMove=null; heldSpeech=[];
+}
+function tryMoveSpeech(ms,delay){
+  const syn=window.speechSynthesis;
+  ms.tries++; speechGen++;
+  syn.cancel();
+  const go=()=>{
+    if(moveSpeech!==ms) return;
+    const utt=makeUtterance(ms.text, ms.tries>=3);  // last try: the phone's own default voice
+    const attempt=ms.tries;
+    utt.onstart=()=>{
+      if(moveSpeech!==ms||attempt!==ms.tries) return;
+      ms.started=true; clearTimeout(ms.timer);
+      ms.timer=setTimeout(()=>finishMoveSpeech(ms),Math.max(3500,ms.text.length*150));
+    };
+    utt.onend=()=>{ if(attempt===ms.tries&&ms.started) finishMoveSpeech(ms); };
+    ms.utt=utt;                                      // keep a reference or Safari may drop it
+    try{ syn.resume(); }catch(e){}
+    syn.speak(utt);
+    ms.timer=setTimeout(()=>{                        // never started
+      if(moveSpeech!==ms||ms.started) return;
+      if(ms.tries<3){ tryMoveSpeech(ms,120); return; }
+      log("🔇 Voice blocked — press any key to hear the move","err");
+      const text=ms.text; syn.cancel(); finishMoveSpeech(ms); unspokenMove=text;
+    },1200);
+  };
+  if(delay) ms.timer=setTimeout(go,delay); else go();
+}
+function finishMoveSpeech(ms){
+  if(moveSpeech!==ms) return;
+  clearTimeout(ms.timer); moveSpeech=null;
+  const waiting=heldSpeech; heldSpeech=[];
+  waiting.forEach(t=>speakRaw(t,true));
+}
+/* runs inside a key press / tap */
+function speakUnspokenMove(){
+  if(!unspokenMove||!ttsEnabled) return;
+  const text=unspokenMove; unspokenMove=null;
+  moveSpeech={text,tries:0,started:false,timer:null};
+  tryMoveSpeech(moveSpeech,0);
+}
+["keydown","touchend"].forEach(t=>document.addEventListener(t,speakUnspokenMove,true));
 
 function readClocks(){
   if(gameMode === "study") { speakRaw("Study mode. No time limit."); return; }
@@ -2432,6 +2487,29 @@ function unlockAudio(){                              // runs inside every key pr
 }
 ["keydown","touchend","click"].forEach(t=>document.addEventListener(t,unlockAudio,true));
 
+/* ── Keep the screen on while the app is open ──
+   The phone drops the lock whenever the page is hidden, so it is asked for
+   again when the page comes back and on every key press or tap. */
+let wakeLock=null, wakeBusy=false, wakeWarned=false;
+async function keepAwake(){
+  if(wakeLock||wakeBusy||document.visibilityState!=="visible") return;
+  if(!navigator.wakeLock){
+    if(!wakeWarned){ wakeWarned=true; log("⚠ Screen lock can't be blocked here — set Auto-Lock to Never","err"); }
+    return;
+  }
+  wakeBusy=true;
+  try{
+    const l=await navigator.wakeLock.request("screen");
+    wakeLock=l; wakeWarned=false;
+    l.addEventListener("release",()=>{ if(wakeLock===l) wakeLock=null; });
+  }catch(e){
+    if(!wakeWarned){ wakeWarned=true; log("⚠ Phone refused to keep the screen on (Low Power Mode?)","err"); }
+  }
+  wakeBusy=false;
+}
+["keydown","touchend","click"].forEach(t=>document.addEventListener(t,keepAwake,true));
+document.addEventListener("visibilitychange",keepAwake);
+
 function playSentFallback(){
   audioStale=true;                                   // rebuilt on the next key press
   try{
@@ -2481,32 +2559,36 @@ function beepSent(){
 function beepOk(){ beep(988,80,0.05); }
 function beepBad(){ beep(180,220,0.06,"square"); }
 
-function speakRaw(text,queue){
+function makeUtterance(text,plain){
+  const utt=new SpeechSynthesisUtterance(text);
+  utt.lang="en-US";   // forces English even without explicit voice
+  utt.rate=0.92;
+  utt.pitch=1.0;
+  const v=plain?null:getEngVoice();
+  if(v) utt.voice=v;
+  return utt;
+}
+/* queue = wait for current speech · isKey = key readout, dropped during a move */
+let lastUtt=null;
+function speakRaw(text,queue,isKey){
   if(!ttsEnabled||!("speechSynthesis" in window)) return;
-  if(!queue) window.speechSynthesis.cancel();   // default behaviour unchanged
-
-  function doSpeak(){
-    const utt=new SpeechSynthesisUtterance(text);
-    utt.lang="en-US";   // forces English even without explicit voice
-    utt.rate=0.92;
-    utt.pitch=1.0;
-    const v=getEngVoice();
-    if(v) utt.voice=v;
-    window.speechSynthesis.speak(utt);
+  if(moveSpeech){
+    if(isKey) return;
+    if(queue) heldSpeech.push(text); else heldSpeech=[text];
+    return;
   }
-
-  // Voices may not be loaded yet on first call
-  if(window.speechSynthesis.getVoices().length>0){
-    setTimeout(doSpeak,10);   // let cancel() settle, and keep call order
-  } else {
-    window.speechSynthesis.addEventListener("voiceschanged", function once(){
-      window.speechSynthesis.removeEventListener("voiceschanged",once);
-      doSpeak();
-    });
-  }
+  if(!queue){ window.speechSynthesis.cancel(); speechGen++; }
+  const gen=speechGen;
+  setTimeout(()=>{                       // let cancel() settle, and keep call order
+    if(gen!==speechGen) return;          // something newer took over
+    lastUtt=makeUtterance(text);
+    try{ window.speechSynthesis.resume(); }catch(e){}
+    window.speechSynthesis.speak(lastUtt);
+  },10);
 }
 function toggleTTS(){
   ttsEnabled=!ttsEnabled;
+  if(!ttsEnabled){ stopMoveSpeech(); if("speechSynthesis" in window) window.speechSynthesis.cancel(); }
   $("tts-toggle-btn").textContent=ttsEnabled?"TTS ON":"TTS OFF";
   $("tts-toggle-btn").style.color=ttsEnabled?"":"var(--text-dim)";
 }
